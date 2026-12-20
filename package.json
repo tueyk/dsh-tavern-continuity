@@ -1,0 +1,31 @@
+{
+  "name": "dsh-tavern-continuity",
+  "displayName": "场记",
+  "version": "0.1.0-dev.1",
+  "private": true,
+  "type": "module",
+  "description": "场记：由扩展维护游戏状态表（主角、人物、物品、技能、任务等），配合酒馆自带上下文压缩，可看可改可固定。",
+  "author": "危晓",
+  "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.mjs",
+    "client.js",
+    "lib",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "dsh-tavern-plugin"
+      ]
+    }
+  }
+}
