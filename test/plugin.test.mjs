@@ -3,6 +3,14 @@ import test from 'node:test'
 import { apply, name as pluginName } from '../index.mjs'
 import { defaultSchema } from '../lib/model.mjs'
 
+function validSummaries(rounds) {
+  return rounds.map(round => ({
+    round,
+    overview: `第 ${round} 轮概要`,
+    text: `第 ${round} 轮` + '记'.repeat(240),
+  }))
+}
+
 function createFakeHost({ member = true } = {}) {
   const handlers = new Map()
   const events = new Map()
@@ -19,10 +27,14 @@ function createFakeHost({ member = true } = {}) {
   let turnSectionDef = null
   let compactionSectionDef = null
   let settlementTaskDef = null
-  let manualTaskDef = null
+  const manualTaskDefs = new Map()
   let cleanup = null
   let nextOps
   let runTaskImpl = null
+  let compactionInfo = {
+    foreground: { mode: 'off', rounds: 20, percent: 80, retainRounds: 10 },
+    background: { mode: 'off', rounds: 20, percent: 80 },
+  }
 
   const keyOf = (gameId, turn) => `${gameId}:${turn}`
   const versionOf = (gameId, turn) => versions.get(keyOf(gameId, turn))
@@ -31,13 +43,13 @@ function createFakeHost({ member = true } = {}) {
 
   const tavern = {
     apiVersion: 8,
-    capabilities: { scriptLibrary: 1 },
+    capabilities: { scriptLibrary: 1, contextCompaction: 1 },
     handle(route, fn) { handlers.set(route, fn) },
     on(event, fn) { events.set(event, fn) },
     turnSection(def) { turnSectionDef = def },
     compactionSection(def) { compactionSectionDef = def },
     settlementTask(def) { settlementTaskDef = def },
-    manualTask(def) { manualTaskDef = def },
+    manualTask(def) { manualTaskDefs.set(def.name, def) },
     member: member ? (def => { memberDef = def }) : undefined,
     async startTask(args) {
       startTaskCalls.push(args)
@@ -59,6 +71,9 @@ function createFakeHost({ member = true } = {}) {
         gameId, turn, textVersion: versionOf(gameId, turn), greeting: false,
         generating, settling, busy: generating || settling, settled: !(generating || settling),
       }
+    },
+    async getContextCompaction() {
+      return JSON.parse(JSON.stringify(compactionInfo))
     },
     async getTurn({ gameId, turn }) {
       const head = headOf(gameId)
@@ -94,6 +109,24 @@ function createFakeHost({ member = true } = {}) {
       }
       return null
     },
+    async listTurnData({ gameId, turn, from = 1, to = turn, limit = 20, cursor } = {}) {
+      const head = headOf(gameId)
+      const at = Number.isInteger(Number(turn)) && Number(turn) >= 1 ? Number(turn) : head
+      const first = Math.max(1, Number(from) || 1)
+      const last = Math.min(head, Number(to) || at, at)
+      const before = cursor && Number.isInteger(cursor.before) ? cursor.before : last + 1
+      const records = []
+      for (let t = Math.min(last, before - 1); t >= first && records.length < limit; t--) {
+        const key = versionOf(gameId, t)
+        if (!key) continue
+        const record = turnRecords.get(`${gameId}:${t}:${key}`)
+        if (record) records.push({ turn: t, textVersion: key, data: JSON.parse(JSON.stringify(record)) })
+      }
+      const nextCursor = records.length === limit && records.at(-1).turn > first
+        ? { version: 'fake', before: records.at(-1).turn }
+        : null
+      return { records, nextCursor }
+    },
     async saveTurnData({ gameId, turn, textVersion, data }) {
       const head = headOf(gameId)
       const t = Number(turn)
@@ -114,10 +147,23 @@ function createFakeHost({ member = true } = {}) {
         || memberDef?.tools?.find(item => item.name === 'state_submit')
       if (runTaskImpl) return await runTaskImpl({ args, tool, host })
       if (Array.isArray(nextOps)) {
-        await tool.execute({ gameId: args.gameId, arguments: { ops: nextOps } })
+        await tool.execute({
+          gameId: args.gameId,
+          arguments: { ops: nextOps, summaries: summariesFromPrompt(args.prompt) },
+        })
       }
       return { text: '' }
     },
+  }
+
+  function summariesFromPrompt(prompt) {
+    const match = String(prompt || '').match(/需要生成纪要的轮次：第 ([0-9、]+) 轮/)
+    if (!match) return []
+    return match[1].split('、').map(Number).filter(Number.isInteger).map(round => ({
+      round,
+      overview: `第 ${round} 轮概要`,
+      text: `第 ${round} 轮` + '记'.repeat(240),
+    }))
   }
 
   const host = {
@@ -133,11 +179,15 @@ function createFakeHost({ member = true } = {}) {
     get turnSectionDef() { return turnSectionDef },
     get compactionSectionDef() { return compactionSectionDef },
     get settlementTaskDef() { return settlementTaskDef },
-    get manualTaskDef() { return manualTaskDef },
+    get manualTaskDef() { return manualTaskDefs.get('tidy-now') || null },
+    get manualTaskDefs() { return manualTaskDefs },
     get cleanup() { return cleanup },
     set nextOps(value) { nextOps = value },
     get nextOps() { return nextOps },
     set runTaskImpl(value) { runTaskImpl = value },
+    setCompaction(value) {
+      compactionInfo = JSON.parse(JSON.stringify(value))
+    },
     setBusy(gameId, patch) { flags.set(gameId, { ...flagsOf(gameId), ...patch }) },
     addTurn(gameId, turn, { text = `第${turn}轮正文`, input = `行动${turn}`, version = `v${turn}` } = {}) {
       if (!turnsByGame.has(gameId)) turnsByGame.set(gameId, new Map())
@@ -164,7 +214,10 @@ function createFakeHost({ member = true } = {}) {
       await settlementTaskDef.run({ gameId, turn, signal: undefined })
     },
     async manual(gameId, turn = headOf(gameId)) {
-      await manualTaskDef.run({ gameId, turn, signal: undefined })
+      await manualTaskDefs.get('tidy-now').run({ gameId, turn, signal: undefined })
+    },
+    async backfill(gameId, turn = headOf(gameId)) {
+      await manualTaskDefs.get('backfill-summaries').run({ gameId, turn, signal: undefined })
     },
   }
 
@@ -178,17 +231,20 @@ function createFakeHost({ member = true } = {}) {
 test('插件名与注册的公开接口', () => {
   assert.equal(pluginName, 'dsh-tavern-continuity')
   const host = createFakeHost()
-  for (const route of ['list', 'update', 'set-pin', 'unpin-edit', 'remove', 'schema', 'settings', 'tidy']) {
+  for (const route of [
+    'list', 'update', 'set-pin', 'unpin-edit', 'remove', 'schema', 'settings', 'tidy',
+    'summary-save', 'summary-remove', 'summary-backfill-info', 'summary-backfill',
+  ]) {
     assert.ok(host.handlers.has(`dsh-tavern-continuity/${route}`), `缺少处理函数 ${route}`)
   }
   assert.equal(host.memberDef.name, 'statekeeper')
   assert.equal(host.memberDef.tools[0].name, 'state_submit')
   assert.equal(host.turnSectionDef.name, 'state')
-  assert.equal(host.compactionSectionDef.name, 'state-memory')
-  assert.match(host.compactionSectionDef.text, /保留专名/)
+  assert.equal(host.compactionSectionDef, null)
   assert.equal(host.settlementTaskDef.name, 'auto-tidy')
   assert.equal(host.manualTaskDef.name, 'tidy-now')
-  assert.ok(host.events.has('context-compacted'))
+  assert.equal(host.manualTaskDefs.get('backfill-summaries').name, 'backfill-summaries')
+  assert.equal(host.events.has('context-compacted'), false)
 })
 
 test('自动整理：不到间隔不调用；到第 8 轮调用一次并写入快照，状态进入本轮注入', async () => {
@@ -411,7 +467,13 @@ test('整理期间剧情版本变化：结果不写入并留下失败原因', as
   host.runTaskImpl = async ({ tool }) => {
     started()
     await new Promise(resolve => { release = resolve })
-    await tool.execute({ gameId: 'g1', arguments: { ops: [{ op: 'add', table: 'hero', fields: { identity: '旧' } }] } })
+    await tool.execute({
+      gameId: 'g1',
+      arguments: {
+        ops: [{ op: 'add', table: 'hero', fields: { identity: '旧' } }],
+        summaries: validSummaries([1, 2, 3, 4, 5, 6, 7, 8]),
+      },
+    })
     return { text: '' }
   }
   const pending = host.manual('g1', 8).then(() => 'resolved', error => error.message)
@@ -428,21 +490,34 @@ test('整理期间剧情版本变化：结果不写入并留下失败原因', as
   assert.match(view.progress.lastTidy.error.message, /剧情已经变化/)
 })
 
-test('归卷事件只记录进度与刷新面板，不调用模型、不改整理水位', async () => {
+test('启用门槛：压缩模式不是关闭时不运行、不调用模型，改回关闭后恢复', async () => {
   const host = createFakeHost()
-  host.addTurns('g1', 6)
+  host.addTurns('g1', 8)
   await host.call('settings', { gameId: 'g1', patch: { autoTidy: false } })
-  host.nextOps = [{ op: 'add', table: 'hero', fields: { identity: '学生' } }]
-  await host.manual('g1', 3)
+  host.setCompaction({
+    foreground: { mode: 'manual', rounds: 20, percent: 80, retainRounds: 10 },
+    background: { mode: 'off', rounds: 20, percent: 80 },
+  })
   const before = host.runTaskCalls.length
-  await host.events.get('context-compacted')({ gameId: 'g1' })
-  assert.equal(host.runTaskCalls.length, before)
   const view = await host.call('list', { gameId: 'g1' })
-  assert.equal(view.progress.compactedTurn, 6)
-  assert.equal(view.snapshot.coversThrough, 3)
-  // 当前线退回低于归卷轮次时，界面不显示过期的归卷进度
-  host.setHead('g1', 4)
-  assert.equal((await host.call('list', { gameId: 'g1' })).progress.compactedTurn, 0)
+  assert.equal(view.running, false)
+  assert.equal(view.gate.foregroundMode, 'manual')
+  assert.match(view.gate.message, /手动/)
+  assert.equal(view.schema, null)
+  await host.settle('g1', 8)
+  await assert.rejects(() => host.manual('g1', 8), /只在「关闭」时运行/)
+  assert.equal(host.runTaskCalls.length, before)
+
+  host.setCompaction({
+    foreground: { mode: 'off', rounds: 20, percent: 80, retainRounds: 10 },
+    background: { mode: 'manual', rounds: 20, percent: 80 },
+  })
+  const resumed = await host.call('list', { gameId: 'g1' })
+  assert.equal(resumed.running, true)
+  assert.match(resumed.gate.hint, /后台/)
+  host.nextOps = []
+  await host.manual('g1', 8)
+  assert.equal(host.runTaskCalls.length, before + 1)
 })
 
 test('自动整理失败后进入间隔冷却，不会每轮反复调用；手动仍可重试', async () => {
@@ -479,7 +554,7 @@ test('开始整理、状态表结构与生成中禁止改动', async () => {
   assert.deepEqual(host.startTaskCalls.at(-1), { gameId: 'g1', name: 'tidy-now' })
 
   host.setBusy('g1', { generating: true })
-  await assert.rejects(() => host.call('tidy', { gameId: 'g1' }), /正在整理状态|生成或结算/)
+  await assert.rejects(() => host.call('tidy', { gameId: 'g1' }), /正在整理或补齐纪要|生成或结算/)
   await assert.rejects(() => host.call('schema', { gameId: 'g1', schema: defaultSchema() }), /生成或结算/)
   host.setBusy('g1', { generating: false })
 
@@ -505,7 +580,9 @@ test('注入：没有快照返回空串；超预算截断在设置的字数内',
   ]
   await host.manual('g1', 8)
   const text = await host.turnSectionDef.text({ gameId: 'g1', turn: 8 })
-  assert.ok(text.length <= 200)
+  const [stateText, summaryText] = text.split('\n\n【剧情纪要】')
+  assert.ok(stateText.length <= 200)
+  assert.ok(summaryText)
   assert.match(text, /还有 \d+ 条状态未列出/)
 })
 
@@ -519,7 +596,10 @@ test('模型输出校验失败自动纠错重试一次，第二次成功写入',
     const ops = calls === 1
       ? [{ op: 'set', table: 'items', id: 'missing', fields: { qty: '1' } }]
       : [{ op: 'add', table: 'items', fields: { name: '铜钥匙', qty: '1' } }]
-    await tool.execute({ gameId: 'g1', arguments: { ops } })
+    await tool.execute({
+      gameId: 'g1',
+      arguments: { ops, summaries: validSummaries([1, 2, 3, 4, 5, 6, 7, 8]) },
+    })
     return { text: '' }
   }
   await host.manual('g1', 8)
@@ -551,7 +631,13 @@ test('首次校验失败后剧情版本变化：不再重试，不写入', async
   let calls = 0
   host.runTaskImpl = async ({ tool }) => {
     calls += 1
-    await tool.execute({ gameId: 'g1', arguments: { ops: [{ op: 'set', table: 'items', id: 'missing', fields: { qty: '1' } }] } })
+    await tool.execute({
+      gameId: 'g1',
+      arguments: {
+        ops: [{ op: 'set', table: 'items', id: 'missing', fields: { qty: '1' } }],
+        summaries: validSummaries([1, 2, 3, 4, 5, 6, 7, 8]),
+      },
+    })
     host.setVersion('g1', 8, 'v8-new')
     return { text: '' }
   }
@@ -706,4 +792,224 @@ test('表级参与整理开关：停用表不更新仍展示，全部停用不�
   const end = await host.call('list', { gameId: 'g1' })
   assert.deepEqual(end.progress.lastTidy, lastBefore)
   assert.equal(end.snapshot.coversThrough, 5)
+})
+
+test('压缩模式能力缺失或查询失败时一律不运行', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 4)
+  host.tavern.capabilities.contextCompaction = 0
+  let view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.running, false)
+  assert.equal(view.gate.code, 'unsupported')
+  await host.settle('g1', 4)
+  assert.equal(host.runTaskCalls.length, 0)
+  assert.equal(await host.turnSectionDef.text({ gameId: 'g1', turn: 4 }), '')
+
+  host.tavern.capabilities.contextCompaction = 1
+  host.tavern.getContextCompaction = async () => { throw new Error('boom') }
+  view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.running, false)
+  assert.equal(view.gate.code, 'query-failed')
+  await assert.rejects(() => host.call('settings', { gameId: 'g1', patch: { autoTidy: false } }), /读不到酒馆的压缩模式/)
+})
+
+test('整理顺带生成每轮纪要，注入含纪要且不占状态文字预算', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 8)
+  await host.call('settings', { gameId: 'g1', patch: { autoTidy: false, stateBudget: 200 } })
+  host.nextOps = [{ op: 'add', table: 'hero', fields: { identity: '学生', location: '灯塔镇' } }]
+  await host.manual('g1', 8)
+  const view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.summaries.length, 8)
+  assert.deepEqual(view.summaries.map(entry => entry.round), [1, 2, 3, 4, 5, 6, 7, 8])
+  for (const entry of view.summaries) {
+    assert.ok(entry.overview.length <= 30)
+    assert.ok(Array.from(entry.text).length >= 240 && Array.from(entry.text).length <= 480)
+    assert.equal(entry.edited, false)
+  }
+  assert.equal(view.snapshot.summaryCount, 8)
+  assert.equal(view.summaryCount, 8)
+  assert.match(host.runTaskCalls[0].prompt, /需要生成纪要的轮次：第 1、2、3、4、5、6、7、8 轮/)
+  const record = host.record('g1', 8)
+  assert.equal(record.coversThrough, 8)
+  assert.equal(record.summaryCount, 8)
+  assert.ok(record.summary)
+
+  const text = await host.turnSectionDef.text({ gameId: 'g1', turn: 8 })
+  const [stateText, summaryText] = text.split('\n\n【剧情纪要】')
+  assert.ok(stateText.length <= 200)
+  assert.match(stateText, /【当前状态】/)
+  assert.ok(summaryText)
+  assert.match(summaryText, /第 8 轮｜概要：第 8 轮概要｜纪要：/)
+})
+
+test('注入最多最近 15 条纪要，超出显示真实未列出条数', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 20)
+  await host.call('settings', { gameId: 'g1', patch: { autoTidy: false } })
+  host.nextOps = []
+  await host.manual('g1', 12)
+  await host.manual('g1', 20)
+  const view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.summaries.length, 20)
+  assert.equal(view.summaryCount, 20)
+  const text = await host.turnSectionDef.text({ gameId: 'g1', turn: 20 })
+  assert.match(text, /第 6 轮｜概要：/)
+  assert.match(text, /第 20 轮｜概要：/)
+  assert.doesNotMatch(text, /第 5 轮｜概要：/)
+  assert.match(text, /（另有 5 条更早纪要未列出）$/)
+})
+
+test('纪要面板操作：编辑、手动新增、删除，重复与长度不合规被拒', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 8)
+  await host.call('settings', { gameId: 'g1', patch: { autoTidy: false } })
+  host.nextOps = []
+  await host.manual('g1', 8)
+  let view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.summaries.length, 8)
+
+  const edited = await host.call('summary-save', {
+    gameId: 'g1', round: 3, overview: '改后概览', text: '改'.repeat(240), isNew: false,
+  })
+  assert.equal(edited.summary.edited, true)
+  view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.summaries.find(entry => entry.round === 3).overview, '改后概览')
+  assert.equal(view.summaries.find(entry => entry.round === 3).edited, true)
+  assert.equal(view.snapshot.summaryCount, 8)
+
+  await assert.rejects(() => host.call('summary-save', {
+    gameId: 'g1', round: 3, overview: '重复', text: '改'.repeat(240), isNew: true,
+  }), /不能重复新增/)
+  await assert.rejects(() => host.call('summary-save', {
+    gameId: 'g1', round: 9, overview: '无此轮', text: '改'.repeat(240), isNew: true,
+  }), /第 1–8 轮/)
+  await assert.rejects(() => host.call('summary-save', {
+    gameId: 'g1', round: 3, overview: '太短', text: '短', isNew: false,
+  }), /240–480 字/)
+
+  host.addTurn('g1', 9)
+  const added = await host.call('summary-save', {
+    gameId: 'g1', round: 9, overview: '手动新增', text: '新增'.repeat(120), isNew: true,
+  })
+  assert.equal(added.summary.edited, true)
+  view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.summaries.length, 9)
+  assert.equal(view.snapshot.summaryCount, 9)
+
+  const removed = await host.call('summary-remove', { gameId: 'g1', round: 3 })
+  assert.equal(removed.count, 8)
+  view = await host.call('list', { gameId: 'g1' })
+  assert.deepEqual(view.summaries.map(entry => entry.round), [1, 2, 4, 5, 6, 7, 8, 9])
+  assert.equal(view.snapshot.summaryCount, 8)
+  await assert.rejects(() => host.call('summary-remove', { gameId: 'g1', round: 3 }), /还没有纪要/)
+})
+
+test('纪要跟随剧情线：回退、重新生成过滤旧线纪要，已有的不被整理覆盖', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 8)
+  await host.call('settings', { gameId: 'g1', patch: { autoTidy: false } })
+  host.nextOps = []
+  await host.manual('g1', 8)
+  let view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.summaries.length, 8)
+
+  host.setHead('g1', 4)
+  view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.summaries.length, 4)
+  assert.deepEqual(view.summaries.map(entry => entry.round), [1, 2, 3, 4])
+
+  host.setHead('g1', 5)
+  host.addTurn('g1', 5, { version: 'v5-regen', text: '新的第 5 轮' })
+  host.setVersion('g1', 5, 'v5-regen')
+  view = await host.call('list', { gameId: 'g1' })
+  assert.deepEqual(view.summaries.map(entry => entry.round), [1, 2, 3, 4])
+
+  const before = view.summaries.find(entry => entry.round === 1)
+  host.nextOps = []
+  await host.manual('g1', 5)
+  const prompt = host.runTaskCalls.at(-1).prompt
+  assert.match(prompt, /需要生成纪要的轮次：第 5 轮/)
+  assert.doesNotMatch(prompt, /需要生成纪要的轮次：第 1、/)
+  view = await host.call('list', { gameId: 'g1' })
+  assert.deepEqual(view.summaries.map(entry => entry.round), [1, 2, 3, 4, 5])
+  assert.equal(view.summaries.find(entry => entry.round === 1).overview, before.overview)
+  assert.equal(view.snapshot.coversThrough, 5)
+})
+
+test('手动补齐纪要：先预检缺轮与批数，确认后分批；不自动写状态快照', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 15)
+  host.nextOps = []
+  const info = await host.call('summary-backfill-info', { gameId: 'g1' })
+  assert.equal(info.missing, 15)
+  assert.equal(info.batches, 2)
+  assert.equal(host.runTaskCalls.length, 0)
+
+  const started = await host.call('summary-backfill', { gameId: 'g1' })
+  assert.deepEqual(started, { started: true })
+  assert.equal(host.startTaskCalls.at(-1).name, 'backfill-summaries')
+  assert.equal(host.runTaskCalls.length, 0)
+
+  await host.backfill('g1', 15)
+  assert.equal(host.runTaskCalls.length, 2)
+  assert.match(host.runTaskCalls[0].prompt, /本批为第 1–12 轮/)
+  assert.match(host.runTaskCalls[0].prompt, /ops 必须交空数组/)
+  assert.match(host.runTaskCalls[1].prompt, /本批为第 13–15 轮/)
+  const view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.summaries.length, 15)
+  assert.equal(view.turn, 15)
+  assert.equal(view.snapshot, null)
+  assert.equal((await host.call('summary-backfill-info', { gameId: 'g1' })).missing, 0)
+})
+
+test('整理中途压缩模式改走：不写纪要与状态快照', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 4)
+  await host.call('settings', { gameId: 'g1', patch: { autoTidy: false } })
+  host.nextOps = []
+  host.runTaskImpl = async ({ tool }) => {
+    await tool.execute({ gameId: 'g1', arguments: { ops: [], summaries: validSummaries([1, 2, 3, 4]) } })
+    host.setCompaction({
+      foreground: { mode: 'manual', rounds: 20, percent: 80, retainRounds: 10 },
+      background: { mode: 'off', rounds: 20, percent: 80 },
+    })
+    return { text: '' }
+  }
+  await assert.rejects(() => host.manual('g1', 4), /只在「关闭」时运行/)
+  host.setCompaction({
+    foreground: { mode: 'off', rounds: 20, percent: 80, retainRounds: 10 },
+    background: { mode: 'off', rounds: 20, percent: 80 },
+  })
+  const view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.summaries.length, 0)
+  assert.equal(view.snapshot, null)
+  assert.equal(view.progress.lastTidy.ok, false)
+  assert.equal(view.progress.lastTidy.error.category, 'precondition')
+})
+
+test('补齐纪要后整理：同轮的状态快照与纪要合存仍可读，已有纪要不重写', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 3)
+  host.nextOps = []
+  await host.call('summary-backfill', { gameId: 'g1' })
+  await host.backfill('g1', 3)
+  assert.equal((await host.call('list', { gameId: 'g1' })).summaries.length, 3)
+  assert.equal(host.record('g1', 3).coversThrough, undefined)
+
+  await host.call('settings', { gameId: 'g1', patch: { autoTidy: false } })
+  host.nextOps = [{ op: 'add', table: 'hero', fields: { identity: '学生' } }]
+  await host.manual('g1', 3)
+  const prompt = host.runTaskCalls.at(-1).prompt
+  assert.match(prompt, /本窗没有需要生成的场记纪要/)
+  const view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.summaries.length, 3)
+  assert.equal(view.snapshot.coversThrough, 3)
+  const record = host.record('g1', 3)
+  assert.equal(record.coversThrough, 3)
+  assert.equal(record.summary.round, 3)
+  const text = await host.turnSectionDef.text({ gameId: 'g1', turn: 3 })
+  assert.match(text, /【当前状态】/)
+  assert.match(text, /【剧情纪要】/)
+  assert.match(text, /第 3 轮｜概要/)
 })

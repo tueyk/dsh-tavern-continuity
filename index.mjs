@@ -2,7 +2,7 @@
 // 只用 DSH Tavern 的公开插件接口（ctx.tavern），不改宿主、不读宿主文件。
 import { createMemoryService } from './lib/service.mjs'
 import { PLUGIN } from './lib/model.mjs'
-import { STATEKEEPER_SYSTEM, COMPACTION_TEXT } from './lib/prompts.mjs'
+import { STATEKEEPER_SYSTEM } from './lib/prompts.mjs'
 
 export const name = PLUGIN
 export const inject = ['tavern']
@@ -23,6 +23,7 @@ export function apply(ctx) {
   if (!essentials.every(method => typeof tavern[method] === 'function')) return
 
   const service = createMemoryService(tavern)
+  service.reportGateAtLoad?.().catch(error => warn('读取压缩模式失败:', error?.message || error))
 
   // 常驻成员「场记员」：固定系统提示词与一个 state_submit 工具；缺 member 时退回一次性 runTask 带工具。
   let memberReady = false
@@ -73,6 +74,18 @@ export function apply(ctx) {
   registerHandle('tidy', async args => {
     return await service.requestTidy(args?.gameId)
   })
+  registerHandle('summary-save', async args => {
+    return await service.saveSummary(args?.gameId, args || {})
+  })
+  registerHandle('summary-remove', async args => {
+    return await service.removeSummary(args?.gameId, args || {})
+  })
+  registerHandle('summary-backfill-info', async args => {
+    return await service.summaryBackfillInfo(args?.gameId)
+  })
+  registerHandle('summary-backfill', async args => {
+    return await service.requestSummaryBackfill(args?.gameId)
+  })
 
   // 每轮正文请求：按当前结构全量渲染状态，受预算限制；出错时不注入，正文照常。
   if (typeof tavern.turnSection === 'function') {
@@ -83,28 +96,6 @@ export function apply(ctx) {
       })
     } catch (error) {
       warn('注册状态注入失败:', error?.message || error)
-    }
-  }
-
-  // 配合酒馆自带的上下文压缩：只补充提示词要求，不读取摘要正文，不调模型。
-  if (typeof tavern.compactionSection === 'function') {
-    try {
-      tavern.compactionSection({ name: 'state-memory', text: COMPACTION_TEXT })
-    } catch (error) {
-      warn('注册压缩补充要求失败:', error?.message || error)
-    }
-  }
-
-  // 归卷完成通知：只记录归卷水位和刷新面板，不碰整理水位、不调模型。
-  if (typeof tavern.on === 'function') {
-    try {
-      tavern.on('context-compacted', async ({ gameId } = {}) => {
-        try { await service.recordCompacted(gameId) } catch (error) {
-          warn('记录归卷进度失败:', error?.message || error)
-        }
-      })
-    } catch (error) {
-      warn('注册归卷监听失败:', error?.message || error)
     }
   }
 
@@ -135,7 +126,7 @@ export function apply(ctx) {
       tavern.manualTask({
         name: 'tidy-now',
         title: '立即整理状态',
-        description: '把上次整理之后的新剧情里发生的变化收进状态表',
+        description: '把上次整理之后的新剧情里发生的变化收进状态表，并补本窗纪要',
         ...(memberReady ? { member: 'statekeeper' } : {}),
         async run({ gameId, turn, signal }) {
           await service.runManualTidy(gameId, { head: turn, signal })
@@ -143,6 +134,28 @@ export function apply(ctx) {
       })
     } catch (error) {
       warn('注册手动整理任务失败:', error?.message || error)
+    }
+  }
+
+  // 手动补齐纪要：只在面板确认后由玩家触发，补当前剧情线缺少的轮次。
+  if (typeof tavern.manualTask === 'function') {
+    try {
+      tavern.manualTask({
+        name: 'backfill-summaries',
+        title: '补齐纪要',
+        description: '补齐当前剧情线上还没有场记纪要的轮次',
+        ...(memberReady ? { member: 'statekeeper' } : {}),
+        async run({ gameId, turn, signal }) {
+          try {
+            await service.runManualSummaryBackfill(gameId, { head: turn, signal })
+          } catch (error) {
+            warn('补齐纪要任务异常:', error?.message || error)
+            throw error
+          }
+        },
+      })
+    } catch (error) {
+      warn('注册补齐纪要任务失败:', error?.message || error)
     }
   }
 

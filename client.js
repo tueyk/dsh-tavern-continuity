@@ -402,6 +402,7 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState(null)
       const [action, setAction] = useState('')
       const [editing, setEditing] = useState(null)
+      const [summaryEdit, setSummaryEdit] = useState(null)
       const [showSettings, setShowSettings] = useState(false)
 
       const reload = useCallback(async (quiet = false) => {
@@ -418,7 +419,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         ensureStyles()
         let alive = true
-        setData(null); setError(''); setLoading(true); setNotice(null); setEditing(null); setShowSettings(false)
+        setData(null); setError(''); setLoading(true); setNotice(null); setEditing(null); setSummaryEdit(null); setShowSettings(false)
         if (gameId) {
           call(ui, 'list', { gameId })
             .then(next => { if (alive) { setData(next); setLoading(false) } })
@@ -433,7 +434,13 @@ window.__ModuleLoader__.load({
               .catch(() => {})
           })
         } catch { /* ignore */ }
-        return () => { alive = false; try { stop?.() } catch { /* ignore */ } }
+        const timer = setInterval(() => {
+          if (!alive || !gameId) return
+          call(ui, 'list', { gameId })
+            .then(next => { if (alive) setData(next) })
+            .catch(() => {})
+        }, 10000)
+        return () => { alive = false; clearInterval(timer); try { stop?.() } catch { /* ignore */ } }
       }, [ui, gameId])
 
       const runAction = async (name, fn, success) => {
@@ -454,13 +461,26 @@ window.__ModuleLoader__.load({
       if (loading) return h('div', { className: 'tm-panel' }, h('div', { className: 'tm-empty' }, '正在读取状态…'))
       if (error) return h('div', { className: 'tm-panel' }, h('div', { className: 'tm-notice tm-error' }, error))
       if (!data) return h('div', { className: 'tm-panel' }, h('div', { className: 'tm-empty' }, '还没有可查看的对局'))
+      if (data.running === false) {
+        const gate = data.gate || {}
+        return h('div', { className: 'tm-panel' },
+          h('div', { className: 'tm-card' },
+            h('div', { className: 'tm-head' }, h('h3', { className: 'tm-title' }, '场记')),
+            h('div', { className: 'tm-notice tm-error' }, h('span', null, gate.message || '场记当前未运行。')),
+            h('div', { className: 'tm-meta' }, `当前压缩模式：${gate.foregroundLabel || gate.foregroundMode || '未能确认'}`),
+            gate.backgroundMode ? h('div', { className: 'tm-meta' }, `剧情后台压缩：${gate.backgroundLabel || gate.backgroundMode}`) : null,
+            gate.hint ? h('div', { className: 'tm-notice' }, h('span', null, gate.hint)) : null,
+            h('div', { className: 'tm-hint' }, '场记只在酒馆压缩模式为「关闭」时运行；修改设置后，下一轮或稍等面板自动刷新时生效。')))
+      }
+      if (!data.schema || !data.settings) return h('div', { className: 'tm-panel' }, h('div', { className: 'tm-empty' }, '暂时读不到场记设置。'))
 
       const snapshot = data.snapshot
       const rowsByTable = snapshot?.rows || {}
+      const summaries = Array.isArray(data.summaries) ? data.summaries : []
       const tidyThrough = snapshot?.coversThrough ?? 0
       const autoText = data.settings.autoTidy ? `开（每 ${data.settings.tidyEvery} 轮）` : '关'
       const canEdit = data.canEdit !== false && !action
-      const busy = data.busy || data.generating || data.settling || data.tidyRunning || !!action
+      const busy = data.busy || data.generating || data.settling || data.tidyRunning || data.backfillRunning || !!action
       const lastTidy = data.progress?.lastTidy || null
       const lastTidyStale = Boolean(lastTidy && Number.isInteger(lastTidy.toTurn) && lastTidy.toTurn > data.turn)
       const lastTidySource = lastTidy ? (lastTidy.source === 'auto' ? '自动' : '手动') : ''
@@ -506,6 +526,54 @@ window.__ModuleLoader__.load({
         runAction('remove', () => call(ui, 'remove', { gameId, tableId: table.id, id: row.id }), '已删除。')
       }
       const tidy = () => runAction('tidy', () => call(ui, 'tidy', { gameId }), '已开始整理，完成后会自动刷新。')
+      const startSummaryAdd = () => {
+        if (busy) return
+        setSummaryEdit({ isNew: true, round: '', overview: '', text: '' })
+        setNotice(null)
+      }
+      const startSummaryEdit = summary => {
+        if (busy) return
+        setSummaryEdit({ isNew: false, round: summary.round, overview: summary.overview || '', text: summary.text || '' })
+        setNotice(null)
+      }
+      const saveSummaryEdit = async () => {
+        if (!summaryEdit || action) return
+        const done = await runAction('summary-save', () => call(ui, 'summary-save', {
+          gameId,
+          round: Number(summaryEdit.round),
+          overview: summaryEdit.overview,
+          text: summaryEdit.text,
+          isNew: summaryEdit.isNew === true,
+        }), '纪要已保存。')
+        if (done) setSummaryEdit(null)
+      }
+      const removeSummary = summary => {
+        if (busy) return
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+          && !window.confirm(`删除第 ${summary.round} 轮的场记纪要？`)) return
+        runAction('summary-remove', () => call(ui, 'summary-remove', { gameId, round: summary.round }), '纪要已删除。')
+      }
+      const backfillSummaries = async () => {
+        if (action || busy) return
+        setAction('backfill-info'); setNotice(null)
+        try {
+          const info = await call(ui, 'summary-backfill-info', { gameId })
+          if (!info.missing) {
+            setNotice({ type: 'ok', text: '当前剧情线没有缺少的场记纪要。' })
+            return
+          }
+          const prompt = `将补齐 ${info.missing} 轮纪要，分 ${info.batches} 批，每批一次后台模型调用。确认开始？`
+          const ok = typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(prompt) : true
+          if (!ok) return
+          await call(ui, 'summary-backfill', { gameId })
+          setNotice({ type: 'ok', text: '已开始补齐纪要，完成后会自动刷新。' })
+        } catch (err) {
+          setNotice({ type: 'error', text: messageOf(err) })
+        } finally {
+          setAction('')
+          await reload(true)
+        }
+      }
 
       return h('div', { className: 'tm-panel' },
         h('div', { className: 'tm-card' },
@@ -516,10 +584,10 @@ window.__ModuleLoader__.load({
                 showSettings ? '收起设置与状态表' : '设置与状态表'))),
           h('div', { className: 'tm-meta' },
             `整理至第 ${tidyThrough} 轮`,
-            data.progress?.compactedTurn > 0 ? ` · 归卷至第 ${data.progress.compactedTurn} 轮` : '',
+            ` · 压缩模式：${data.gate?.foregroundLabel || '关闭'}`,
             ` · 自动整理：${autoText}`),
           lastTidySummary ? h('div', { className: 'tm-meta' }, lastTidySummary) : null,
-          h('div', { className: 'tm-hint' }, '上下文压缩与摘要由酒馆自带，本扩展只补充摘要要求并在归卷后记录进度。'),
+          h('div', { className: 'tm-hint' }, data.gate?.hint || '压缩模式为关闭时，场记自行维护并注入剧情纪要；不读取酒馆自带摘要。'),
           h('div', { className: 'tm-actions' },
             h('button', {
               type: 'button', className: 'tm-btn tm-primary', disabled: busy || !data.turn || !data.canEdit,
@@ -535,6 +603,59 @@ window.__ModuleLoader__.load({
               h('span', null, notice.text),
               h('button', { type: 'button', 'aria-label': '关闭提示', onClick: () => setNotice(null) }, '×'))
             : null),
+
+        h('section', { className: 'tm-section' },
+          h('div', { className: 'tm-section-head' },
+            h('h4', { className: 'tm-section-title' }, '剧情纪要'),
+            h('span', { className: 'tm-count' }, `${summaries.length} 条 · 每轮一条 · 注入最近 15 条`)),
+          h('div', { className: 'tm-actions' },
+            h('button', {
+              type: 'button', className: 'tm-btn tm-sm', disabled: busy || !canEdit || !!summaryEdit, onClick: startSummaryAdd,
+            }, '手动新增纪要'),
+            h('button', {
+              type: 'button', className: 'tm-btn tm-primary tm-sm', disabled: busy || !canEdit || !data.turn || !!summaryEdit, onClick: backfillSummaries,
+            }, data.backfillRunning || action === 'backfill-info' ? '正在补齐…' : '补齐纪要'),
+            h('span', { className: 'tm-hint' }, '补齐只补缺少的轮次，不覆盖已有纪要。')),
+          data.backfillRunning
+            ? h('div', { className: 'tm-meta' }, data.backfillProgress
+              ? `补齐中：已完成 ${data.backfillProgress.done} / ${data.backfillProgress.total} 轮`
+              : '正在补齐纪要…')
+            : null,
+          summaryEdit
+            ? h('div', { className: 'tm-edit' },
+              summaryEdit.isNew
+                ? h('label', { className: 'tm-field' }, h('span', { className: 'tm-label' }, `覆盖轮次（1–${data.turn || '?'}）`),
+                  h('input', {
+                    className: 'tm-input tm-short', type: 'number', min: 1, max: data.turn || 1, value: summaryEdit.round, disabled: !!action,
+                    onChange: event => setSummaryEdit(prev => prev ? ({ ...prev, round: event.target.value }) : prev),
+                  }))
+                : h('div', { className: 'tm-meta' }, `覆盖第 ${summaryEdit.round} 轮`),
+              h('label', { className: 'tm-field' }, h('span', { className: 'tm-label' }, '概览（不超过 30 字）'),
+                h('input', {
+                  className: 'tm-input', value: summaryEdit.overview, disabled: !!action,
+                  onChange: event => setSummaryEdit(prev => prev ? ({ ...prev, overview: event.target.value }) : prev),
+                })),
+              h('label', { className: 'tm-field' }, h('span', { className: 'tm-label' }, '纪要正文（240–480 字）'),
+                h('textarea', {
+                  className: 'tm-input', rows: 5, value: summaryEdit.text, disabled: !!action,
+                  onChange: event => setSummaryEdit(prev => prev ? ({ ...prev, text: event.target.value }) : prev),
+                })),
+              h('div', { className: 'tm-actions' },
+                h('button', { type: 'button', className: 'tm-btn tm-primary tm-sm', disabled: !!action, onClick: saveSummaryEdit },
+                  action === 'summary-save' ? '保存中…' : '保存纪要'),
+                h('button', { type: 'button', className: 'tm-btn tm-sm', disabled: !!action, onClick: () => setSummaryEdit(null) }, '取消')))
+            : null,
+          !summaries.length
+            ? h('div', { className: 'tm-empty' }, '还没有场记纪要；整理或等自动整理后会出现，也可以手动新增或补齐。')
+            : h('div', { className: 'tm-rows' }, summaries.map(summary => h('div', { className: 'tm-row', key: summary.round },
+              h('div', { className: 'tm-row-top' },
+                h('span', { className: 'tm-row-id' }, `第 ${summary.round} 轮`),
+                summary.edited ? h('span', { className: 'tm-flags' }, h('span', { className: 'tm-flag tm-flag-edit' }, '玩家改过')) : null),
+              h('div', { className: 'tm-meta' }, `概要：${summary.overview}`),
+              h('div', { className: 'tm-field-text' }, summary.text),
+              h('div', { className: 'tm-actions' },
+                h('button', { type: 'button', className: 'tm-btn tm-sm', disabled: busy || !canEdit || !!summaryEdit, onClick: () => startSummaryEdit(summary) }, '编辑'),
+                h('button', { type: 'button', className: 'tm-btn tm-danger tm-sm', disabled: busy || !canEdit || !!summaryEdit, onClick: () => removeSummary(summary) }, '删除')))))),
 
         showSettings
           ? h(SettingsPanel, {

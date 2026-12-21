@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   defaultSchema, validateSchema, projectRows, renderStateText, applyOps, buildUpdatedRow,
   normalizeSettings, mergeSettings, makeSnapshot, snapshotBytes, countRows, normalizeProgress, SNAPSHOT_BYTES,
+  validateSummaryDraft, validateSummarySet, normalizeStoredSummary, renderSummaryText,
 } from '../lib/model.mjs'
 
 test('默认结构：五张内置表，主角单条、其余多条', () => {
@@ -288,7 +289,7 @@ test('快照：makeSnapshot 归一化并计数，大小限制可判', () => {
 
 test('进度归一化：lastTidy 记录校验，不再读取旧 lastTidyError', () => {
   assert.deepEqual(normalizeProgress({ compactedTurn: 3, lastTidyError: { message: '旧字段' } }), {
-    compactedTurn: 3, compactedAt: null, lastTidy: null,
+    lastTidy: null,
   })
   const progress = normalizeProgress({
     compactedTurn: 4,
@@ -314,4 +315,46 @@ test('进度归一化：lastTidy 记录校验，不再读取旧 lastTidyError', 
   assert.equal(failed.fromTurn, null)
   assert.deepEqual(failed.error, { category: 'infrastructure', message: '坏了' })
   assert.equal(normalizeProgress({ lastTidy: { source: 'other' } }).lastTidy, null)
+})
+
+test('场记纪要规格：概览、正文长度与每轮覆盖校验', () => {
+  const good = { overview: '拿到铜钥匙', text: '记'.repeat(240) }
+  assert.deepEqual(validateSummaryDraft(good), good)
+  assert.throws(() => validateSummaryDraft({ overview: '', text: good.text }), /缺少概览/)
+  assert.throws(() => validateSummaryDraft({ overview: '概'.repeat(31), text: good.text }), /超过 30 字/)
+  assert.throws(() => validateSummaryDraft({ overview: '短', text: '记'.repeat(239) }), /240–480 字/)
+  assert.throws(() => validateSummaryDraft({ overview: '长', text: '记'.repeat(481) }), /240–480 字/)
+
+  const set = validateSummarySet([
+    { round: 2, overview: '第二轮', text: '记'.repeat(241) },
+    { round: 1, overview: '第一轮', text: '记'.repeat(240) },
+  ], [1, 2])
+  assert.deepEqual(set.map(entry => entry.round), [1, 2])
+  assert.throws(() => validateSummarySet([{ round: 1, overview: '一', text: '记'.repeat(240) }], [1, 2]), /缺少第 2 轮的纪要/)
+  assert.throws(() => validateSummarySet([
+    { round: 1, overview: '一', text: '记'.repeat(240) },
+    { round: 1, overview: '又', text: '记'.repeat(240) },
+  ], [1]), /重复/)
+  assert.throws(() => validateSummarySet([
+    { round: 3, overview: '三', text: '记'.repeat(240) },
+  ], [1]), /不在本窗/)
+  const stored = normalizeStoredSummary({ round: 3, overview: '概', text: '记'.repeat(240), edited: true, updatedAt: 'x' }, 3)
+  assert.equal(stored.edited, true)
+  assert.equal(normalizeStoredSummary({ round: 3, overview: '概', text: '短' }, 3), null)
+})
+
+test('剧情纪要注入：最多最近 15 条，超出时显示真实未列出条数', () => {
+  const entries = Array.from({ length: 20 }, (_, index) => ({
+    round: index + 1,
+    overview: `概${index + 1}`,
+    text: '记'.repeat(240),
+  }))
+  const text = renderSummaryText(entries)
+  assert.match(text, /^【剧情纪要】/)
+  assert.match(text, /第 6 轮/)
+  assert.match(text, /第 20 轮/)
+  assert.doesNotMatch(text, /第 5 轮/)
+  assert.match(text, /（另有 5 条更早纪要未列出）$/)
+  assert.equal(renderSummaryText([]), '')
+  assert.equal(renderSummaryText(entries.slice(0, 15)).includes('未列出'), false)
 })
