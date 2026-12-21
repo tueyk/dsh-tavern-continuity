@@ -10,7 +10,6 @@ window.__ModuleLoader__.load({
     const PLUGIN = 'dsh-tavern-continuity'
     const PANEL_ID = 'state'
     const STYLE_ID = 'dsh-tavern-continuity-styles'
-    const BUILTIN_IDS = ['hero', 'characters', 'items', 'skills', 'quests']
 
     const CSS = `
 .tm-panel, .tm-settings {
@@ -97,6 +96,7 @@ window.__ModuleLoader__.load({
 .tm-settings .tm-table-def { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--tm-border); border-radius: 8px; }
 .tm-settings .tm-col-row { display: flex; align-items: flex-end; gap: 6px; flex-wrap: wrap; }
 .tm-settings .tm-col-row .tm-field { flex: 1 1 120px; }
+.tm-settings .tm-grid > label.tm-rule-field { flex: 1 1 220px; }
 `
 
     function ensureStyles() {
@@ -122,15 +122,28 @@ window.__ModuleLoader__.load({
       return date.toLocaleString()
     }
 
+    const TIDY_ERROR_LABEL = {
+      model: '模型交回的内容没通过校验',
+      infrastructure: '整理过程中断',
+      precondition: '剧情或状态已变化',
+    }
+
     function cleanSchemaDraft(draft) {
       return {
         tables: (draft?.tables || []).map(table => ({
           id: String(table.id || '').trim(),
           title: String(table.title || '').trim(),
           single: Boolean(table.single),
+          enabled: table.enabled !== false,
+          hidden: table.hidden === true,
+          note: String(table.note || '').trim(),
+          addRule: String(table.addRule || '').trim(),
+          setRule: String(table.setRule || '').trim(),
+          removeRule: String(table.removeRule || '').trim(),
           columns: (table.columns || []).map(column => ({
             key: String(column.key || '').trim(),
             label: String(column.label || '').trim(),
+            hidden: column.hidden === true,
           })),
         })),
       }
@@ -200,17 +213,9 @@ window.__ModuleLoader__.load({
         setSchema(prev => {
           const next = clone(prev)
           const table = next.tables[tableIndex]
-          if (table.columns.length >= 20) return prev
-          table.columns.push({ key: `col_${randomPart()}`, label: '新列', isNew: true })
-          return next
-        })
-      }
-      const removeColumn = (tableIndex, columnIndex) => {
-        setSchema(prev => {
-          const next = clone(prev)
-          const table = next.tables[tableIndex]
-          if (table.columns.length <= 1) return prev
-          table.columns.splice(columnIndex, 1)
+          if (!table || (table.columns || []).length >= 20) return prev
+          table.columns = table.columns || []
+          table.columns.push({ key: `col_${randomPart()}`, label: '新列', hidden: false, isNew: true })
           return next
         })
       }
@@ -222,24 +227,31 @@ window.__ModuleLoader__.load({
             id: `t_${randomPart()}`,
             title: '自定义表',
             single: false,
+            enabled: true,
+            hidden: false,
+            note: '',
+            addRule: '',
+            setRule: '',
+            removeRule: '',
             columns: [
-              { key: 'name', label: '名称', isNew: true },
-              { key: 'note', label: '备注', isNew: true },
+              { key: 'name', label: '名称', hidden: false, isNew: true },
+              { key: 'note', label: '备注', hidden: false, isNew: true },
             ],
             isNew: true,
           })
           return next
         })
       }
-      const removeTable = tableIndex => {
-        setSchema(prev => {
-          const next = clone(prev)
-          const table = next.tables[tableIndex]
-          if (!table || BUILTIN_IDS.includes(table.id)) return prev
-          next.tables.splice(tableIndex, 1)
-          return next
+
+      const tables = (schema.tables || []).map((table, index) => ({ table, index }))
+      const visibleTables = tables.filter(item => item.table.hidden !== true)
+      const hiddenTables = tables.filter(item => item.table.hidden === true)
+      const hiddenColumns = []
+      tables.forEach(({ table, index }) => {
+        (table.columns || []).forEach((column, columnIndex) => {
+          if (column.hidden === true) hiddenColumns.push({ table, tableIndex: index, column, columnIndex })
         })
-      }
+      })
 
       return h('div', { className: 'tm-settings' },
         h('h4', null, '整理设置'),
@@ -266,9 +278,15 @@ window.__ModuleLoader__.load({
             busy === 'settings' ? '保存中…' : '保存设置')),
 
         h('h4', null, '状态表结构'),
-        h('p', { className: 'tm-hint' }, '可改表名、增删列；新建的自定义表可改 id 与单条/多条，保存后固定。删除列或表会在下次保存状态时从快照里去掉，旧快照不改。'),
-        schema.tables.map((table, tableIndex) => {
-          const builtin = BUILTIN_IDS.includes(table.id)
+        h('p', { className: 'tm-hint' }, '可改表名、列名与说明规则；表可切换是否参与整理、隐藏或恢复；列可增列、隐藏或恢复（列 key 不变）。表和列不提供彻底删除，隐藏的数据保留在快照里，可随时恢复。隐藏的表和列不显示、不注入、不参与整理。'),
+        visibleTables.map(({ table, index: tableIndex }) => {
+          const columns = table.columns || []
+          const visibleColumnCount = columns.filter(column => column.hidden !== true).length
+          const ruleField = (field, label, placeholder) => h('label', { className: 'tm-field tm-rule-field' }, label,
+            h('textarea', {
+              className: 'tm-input', rows: 2, maxLength: 500, value: table[field] || '', disabled: !!busy,
+              placeholder, onChange: event => patchTable(tableIndex, { [field]: event.target.value }),
+            }))
           return h('div', { className: 'tm-table-def', key: `${tableIndex}:${table.id}` },
             h('div', { className: 'tm-col-row' },
               h('label', { className: 'tm-field', style: { flex: '1 1 120px' } }, '表 id',
@@ -286,10 +304,22 @@ window.__ModuleLoader__.load({
                   type: 'checkbox', checked: Boolean(table.single), disabled: (!table.isNew) || !!busy,
                   onChange: event => patchTable(tableIndex, { single: event.target.checked }),
                 }), '单条'),
-              !builtin
-                ? h('button', { type: 'button', className: 'tm-btn tm-danger tm-sm', disabled: !!busy, onClick: () => removeTable(tableIndex) }, '删除表')
-                : null),
-            (table.columns || []).map((column, columnIndex) => h('div', { className: 'tm-col-row', key: `${columnIndex}:${column.key}` },
+              h('label', { className: 'tm-check' },
+                h('input', {
+                  type: 'checkbox', checked: table.enabled !== false, disabled: !!busy,
+                  onChange: event => patchTable(tableIndex, { enabled: event.target.checked }),
+                }), '参与整理'),
+              h('button', {
+                type: 'button', className: 'tm-btn tm-sm', disabled: !!busy,
+                onClick: () => patchTable(tableIndex, { hidden: true }),
+              }, '隐藏表')),
+            h('div', { className: 'tm-grid' },
+              ruleField('note', '表说明（这张表记什么、不记什么）', '例如：只记会影响剧情的人物与关系，不记路人和一次性物品'),
+              ruleField('addRule', '新增规则（何时新增条目）', '例如：人物首次见面并互通姓名时新增'),
+              ruleField('setRule', '修改规则（何时修改条目）', '例如：关系或当前状态发生明确变化时更新'),
+              ruleField('removeRule', '删除规则（何时删除条目）', '例如：人物确认死亡或彻底离场时删除')),
+            h('p', { className: 'tm-hint' }, '以上四项每项最多 500 字，只用于整理，不会放进每轮正文提示。停用的表不参与整理；停用期间其他表推进了整理的话，这些轮次不会补。'),
+            columns.map((column, columnIndex) => column.hidden === true ? null : h('div', { className: 'tm-col-row', key: `${columnIndex}:${column.key}` },
               h('label', { className: 'tm-field', style: { flex: '1 1 120px' } }, '列 key',
                 h('input', {
                   className: 'tm-input', value: column.key || '', readOnly: !column.isNew, disabled: !column.isNew || !!busy,
@@ -301,12 +331,23 @@ window.__ModuleLoader__.load({
                   onChange: event => patchColumn(tableIndex, columnIndex, { label: event.target.value }),
                 })),
               h('button', {
-                type: 'button', className: 'tm-btn tm-sm', disabled: !!busy || (table.columns || []).length <= 1,
-                onClick: () => removeColumn(tableIndex, columnIndex),
-              }, '删列'))),
+                type: 'button', className: 'tm-btn tm-sm', disabled: !!busy || visibleColumnCount <= 1,
+                onClick: () => patchColumn(tableIndex, columnIndex, { hidden: true }),
+              }, '隐藏列'))),
             h('div', { className: 'tm-actions' },
-              h('button', { type: 'button', className: 'tm-btn tm-sm', disabled: !!busy || (table.columns || []).length >= 20, onClick: () => addColumn(tableIndex) }, '加一列')))
+              h('button', { type: 'button', className: 'tm-btn tm-sm', disabled: !!busy || columns.length >= 20, onClick: () => addColumn(tableIndex) }, '加一列')))
         }),
+        (hiddenTables.length || hiddenColumns.length)
+          ? h('div', { className: 'tm-table-def' },
+            h('h4', null, '已隐藏'),
+            h('p', { className: 'tm-hint' }, '隐藏的表和列不显示、不注入、不参与整理，数据保留在快照里，可恢复。'),
+            hiddenTables.map(({ table, index: tableIndex }) => h('div', { className: 'tm-col-row', key: `hidden-table:${tableIndex}:${table.id}` },
+              h('span', { className: 'tm-field-text' }, `表：${table.title}（${table.id}）`),
+              h('button', { type: 'button', className: 'tm-btn tm-sm', disabled: !!busy, onClick: () => patchTable(tableIndex, { hidden: false }) }, '恢复表'))),
+            hiddenColumns.map(({ table, tableIndex, column, columnIndex }) => h('div', { className: 'tm-col-row', key: `hidden-col:${tableIndex}:${columnIndex}:${column.key}` },
+              h('span', { className: 'tm-field-text' }, `列：${table.title} · ${column.label}（${column.key}）`),
+              h('button', { type: 'button', className: 'tm-btn tm-sm', disabled: !!busy, onClick: () => patchColumn(tableIndex, columnIndex, { hidden: false }) }, '恢复列'))))
+          : null,
         h('div', { className: 'tm-actions' },
           h('button', { type: 'button', className: 'tm-btn tm-sm', disabled: !!busy || schema.tables.length >= 20, onClick: addTable }, '添加自定义表'),
           h('button', { type: 'button', className: 'tm-btn tm-primary tm-sm', disabled: !!busy, onClick: saveSchema },
@@ -315,10 +356,11 @@ window.__ModuleLoader__.load({
 
     function TableSection({ table, rows, canEdit, editing, action, onStartEdit, onEditField, onCancelEdit, onSaveEdit, onPin, onUnpinEdit, onDelete }) {
       const disabled = !canEdit || !!action
+      const visibleColumns = (table.columns || []).filter(column => column.hidden !== true)
       return h('section', { className: 'tm-section' },
         h('div', { className: 'tm-section-head' },
           h('h4', { className: 'tm-section-title' }, table.title),
-          h('span', { className: 'tm-count' }, `${(rows || []).length} 条`)),
+          h('span', { className: 'tm-count' }, `${(rows || []).length} 条${table.enabled === false ? ' · 不参与整理' : ''}`)),
         !(rows && rows.length)
           ? h('div', { className: 'tm-empty' }, table.single ? '还没有记录' : '暂无条目')
           : h('div', { className: 'tm-rows' }, rows.map(row => {
@@ -331,7 +373,7 @@ window.__ModuleLoader__.load({
                   row.edited ? h('span', { className: 'tm-flag tm-flag-edit' }, '已改过') : null)),
               isEditing
                 ? h('div', { className: 'tm-edit' },
-                  table.columns.map(column => h('label', { className: 'tm-field', key: column.key },
+                  visibleColumns.map(column => h('label', { className: 'tm-field', key: column.key },
                     h('span', { className: 'tm-label' }, column.label),
                     h('textarea', {
                       className: 'tm-input', rows: 2, value: editing.values?.[column.key] ?? '', disabled: !!action,
@@ -341,7 +383,7 @@ window.__ModuleLoader__.load({
                     h('button', { type: 'button', className: 'tm-btn tm-primary tm-sm', disabled: !!action, onClick: onSaveEdit }, action === 'save' ? '保存中…' : '保存'),
                     h('button', { type: 'button', className: 'tm-btn tm-sm', disabled: !!action, onClick: onCancelEdit }, '取消')))
                 : h('div', { className: 'tm-fields' },
-                  table.columns.filter(column => row.values?.[column.key]).map(column => h('span', { className: 'tm-field-text', key: column.key },
+                  visibleColumns.filter(column => row.values?.[column.key]).map(column => h('span', { className: 'tm-field-text', key: column.key },
                     h('span', { className: 'tm-label-inline' }, `${column.label}：`), row.values[column.key]))),
               !isEditing
                 ? h('div', { className: 'tm-actions' },
@@ -419,12 +461,25 @@ window.__ModuleLoader__.load({
       const autoText = data.settings.autoTidy ? `开（每 ${data.settings.tidyEvery} 轮）` : '关'
       const canEdit = data.canEdit !== false && !action
       const busy = data.busy || data.generating || data.settling || data.tidyRunning || !!action
-      const lastError = data.progress?.lastTidyError
+      const lastTidy = data.progress?.lastTidy || null
+      const lastTidyStale = Boolean(lastTidy && Number.isInteger(lastTidy.toTurn) && lastTidy.toTurn > data.turn)
+      const lastTidySource = lastTidy ? (lastTidy.source === 'auto' ? '自动' : '手动') : ''
+      const lastTidyCategory = lastTidy && lastTidy.error
+        ? (TIDY_ERROR_LABEL[lastTidy.error.category] || '整理失败') : '整理失败'
+      const lastTidySummary = !lastTidy ? '' : (
+        lastTidy.ok
+          ? `上次整理：第 ${lastTidy.fromTurn ?? '?'}–${lastTidy.toTurn ?? '?'} 轮（${lastTidySource}），新增 ${lastTidy.added} / 修改 ${lastTidy.updated} / 删除 ${lastTidy.removed}${lastTidy.attempts > 1 ? '，含 1 次纠错重试' : ''}${lastTidyStale ? '（回退前的记录）' : ''}`
+          : `上次整理：失败（${lastTidySource}，${lastTidyCategory}）${lastTidyStale ? '（回退前的记录）' : ''}`
+      )
+      const visibleTables = (data.schema.tables || []).filter(table => table.hidden !== true)
 
       const startEdit = (table, row) => {
         if (busy) return
         const values = {}
-        for (const column of table.columns) values[column.key] = row.values?.[column.key] || ''
+        for (const column of table.columns) {
+          if (column.hidden === true) continue
+          values[column.key] = row.values?.[column.key] || ''
+        }
         setEditing({ tableId: table.id, id: row.id, values })
         setNotice(null)
       }
@@ -463,6 +518,7 @@ window.__ModuleLoader__.load({
             `整理至第 ${tidyThrough} 轮`,
             data.progress?.compactedTurn > 0 ? ` · 归卷至第 ${data.progress.compactedTurn} 轮` : '',
             ` · 自动整理：${autoText}`),
+          lastTidySummary ? h('div', { className: 'tm-meta' }, lastTidySummary) : null,
           h('div', { className: 'tm-hint' }, '上下文压缩与摘要由酒馆自带，本扩展只补充摘要要求并在归卷后记录进度。'),
           h('div', { className: 'tm-actions' },
             h('button', {
@@ -470,9 +526,9 @@ window.__ModuleLoader__.load({
               onClick: tidy,
             }, action === 'tidy' || data.tidyRunning ? '正在整理…' : '立即整理状态'),
             data.generating || data.settling ? h('span', { className: 'tm-hint' }, '这一轮还在生成或结算，请等它写完。') : null),
-          lastError
+          lastTidy && !lastTidy.ok && lastTidy.error
             ? h('div', { className: 'tm-notice tm-error' },
-              h('span', null, `上次整理未写入：${lastError.message}${lastError.at ? `（${formatClock(lastError.at)}）` : ''}`))
+              h('span', null, `上次整理未写入：${lastTidy.error.message}${lastTidy.at ? `（${formatClock(lastTidy.at)}）` : ''}`))
             : null,
           notice
             ? h('div', { className: `tm-notice tm-${notice.type === 'error' ? 'error' : 'ok'}` },
@@ -488,10 +544,12 @@ window.__ModuleLoader__.load({
           })
           : null,
 
-        (!snapshot || !(snapshot.rowCount > 0))
+        (!snapshot || ((snapshot.rowCount || 0) === 0))
           ? h('div', { className: 'tm-empty' },
             '还没有状态记录：点上方“立即整理状态”，开启自动整理后也会每过设定轮数整理一次。')
-          : data.schema.tables.map(table => h(TableSection, {
+          : visibleTables.length === 0
+            ? h('div', { className: 'tm-empty' }, '状态表都已隐藏，可在「设置与状态表」里恢复。')
+            : visibleTables.map(table => h(TableSection, {
             key: table.id,
             table,
             rows: rowsByTable[table.id] || [],

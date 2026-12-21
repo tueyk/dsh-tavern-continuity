@@ -212,7 +212,14 @@ test('自动整理：不到间隔不调用；到第 8 轮调用一次并写入�
   assert.equal(view.snapshot.rows.hero[0].values.identity, '学生')
   assert.equal(view.snapshot.rows.items[0].values.name, '铜钥匙')
   assert.equal(view.canEdit, true)
-  assert.equal(view.progress.lastTidyError, null)
+  assert.deepEqual(
+    { ...view.progress.lastTidy, elapsedMs: 0 },
+    {
+      at: view.progress.lastTidy.at, source: 'auto', turn: 8, fromTurn: 1, toTurn: 8,
+      attempts: 1, added: 2, updated: 0, removed: 0, elapsedMs: 0, ok: true, error: null,
+    },
+  )
+  assert.equal(typeof view.progress.lastTidy.elapsedMs, 'number')
   assert.equal(typeof host.published.at(-1)?.data?.busy, 'boolean')
 
   const injected = await host.turnSectionDef.text({ gameId: 'g1', turn: 8 })
@@ -284,12 +291,17 @@ test('玩家编辑、固定、解除保护、删除与模型保护', async () =>
 
   // 玩家改过的条目被模型改动 → 整次失败，快照不变
   host.addTurn('g1', 5)
+  const callsBeforeProtect = host.runTaskCalls.length
   host.nextOps = [{ op: 'set', table: 'characters', id: charId, fields: { status: '死亡' } }]
   await assert.rejects(() => host.manual('g1', 5), /已被玩家固定或修改/)
+  assert.equal(host.runTaskCalls.length, callsBeforeProtect + 2) // 首次 + 一次纠错重试
   after = await host.call('list', { gameId: 'g1' })
   assert.equal(after.snapshot.rows.characters[0].values.status, '受伤')
   assert.equal(after.snapshot.coversThrough, 4)
-  assert.match(after.progress.lastTidyError.message, /已被玩家固定或修改/)
+  assert.equal(after.progress.lastTidy.ok, false)
+  assert.equal(after.progress.lastTidy.attempts, 2)
+  assert.equal(after.progress.lastTidy.error.category, 'model')
+  assert.match(after.progress.lastTidy.error.message, /已被玩家固定或修改/)
   assert.equal(host.record('g1', 5), null)
 
   // 固定、取消固定、交还模型
@@ -308,7 +320,9 @@ test('玩家编辑、固定、解除保护、删除与模型保护', async () =>
   await host.manual('g1', 5)
   after = await host.call('list', { gameId: 'g1' })
   assert.equal(after.snapshot.rows.characters[0].values.status, '恢复')
-  assert.equal(after.progress.lastTidyError, null)
+  assert.equal(after.progress.lastTidy.ok, true)
+  assert.equal(after.progress.lastTidy.error, null)
+  assert.equal(after.progress.lastTidy.attempts, 1)
 
   // 删除
   host.nextOps = []
@@ -408,7 +422,10 @@ test('整理期间剧情版本变化：结果不写入并留下失败原因', as
   assert.match(message, /剧情已经变化/)
   assert.equal(host.record('g1', 8), null)
   const view = await host.call('list', { gameId: 'g1' })
-  assert.match(view.progress.lastTidyError.message, /剧情已经变化/)
+  assert.equal(view.progress.lastTidy.ok, false)
+  assert.equal(view.progress.lastTidy.error.category, 'precondition')
+  assert.equal(view.progress.lastTidy.attempts, 1)
+  assert.match(view.progress.lastTidy.error.message, /剧情已经变化/)
 })
 
 test('归卷事件只记录进度与刷新面板，不调用模型、不改整理水位', async () => {
@@ -433,20 +450,24 @@ test('自动整理失败后进入间隔冷却，不会每轮反复调用；手�
   host.addTurns('g1', 8)
   host.nextOps = null // 模型没有交回工具
   await host.settle('g1', 8)
-  assert.equal(host.runTaskCalls.length, 1)
+  assert.equal(host.runTaskCalls.length, 2) // 首次 + 一次纠错重试
   let view = await host.call('list', { gameId: 'g1' })
-  assert.match(view.progress.lastTidyError.message, /模型没有交回状态更新/)
+  assert.equal(view.progress.lastTidy.ok, false)
+  assert.equal(view.progress.lastTidy.error.category, 'model')
+  assert.equal(view.progress.lastTidy.attempts, 2)
+  assert.match(view.progress.lastTidy.error.message, /模型没有交回状态更新/)
 
   host.addTurn('g1', 9)
   host.nextOps = [{ op: 'add', table: 'hero', fields: { identity: '学生' } }]
   await host.settle('g1', 9)
-  assert.equal(host.runTaskCalls.length, 1) // 冷却中跳过
+  assert.equal(host.runTaskCalls.length, 2) // 冷却中跳过
 
   for (let i = 10; i <= 16; i++) host.addTurn('g1', i)
   await host.settle('g1', 16)
-  assert.equal(host.runTaskCalls.length, 2)
+  assert.equal(host.runTaskCalls.length, 3)
   view = await host.call('list', { gameId: 'g1' })
-  assert.equal(view.progress.lastTidyError, null)
+  assert.equal(view.progress.lastTidy.ok, true)
+  assert.equal(view.progress.lastTidy.error, null)
   assert.equal(view.snapshot.coversThrough, 12)
 })
 
@@ -486,4 +507,203 @@ test('注入：没有快照返回空串；超预算截断在设置的字数内',
   const text = await host.turnSectionDef.text({ gameId: 'g1', turn: 8 })
   assert.ok(text.length <= 200)
   assert.match(text, /还有 \d+ 条状态未列出/)
+})
+
+test('模型输出校验失败自动纠错重试一次，第二次成功写入', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 8)
+  await host.call('settings', { gameId: 'g1', patch: { autoTidy: false } })
+  let calls = 0
+  host.runTaskImpl = async ({ tool }) => {
+    calls += 1
+    const ops = calls === 1
+      ? [{ op: 'set', table: 'items', id: 'missing', fields: { qty: '1' } }]
+      : [{ op: 'add', table: 'items', fields: { name: '铜钥匙', qty: '1' } }]
+    await tool.execute({ gameId: 'g1', arguments: { ops } })
+    return { text: '' }
+  }
+  await host.manual('g1', 8)
+  assert.equal(host.runTaskCalls.length, 2)
+  const retryPrompt = host.runTaskCalls[1].prompt
+  assert.match(retryPrompt, /【上次交回未通过校验】/)
+  assert.match(retryPrompt, /条目不存在/)
+  assert.match(retryPrompt, /"table":"items"/)
+  const view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.snapshot.rows.items[0].values.name, '铜钥匙')
+  assert.equal(view.progress.lastTidy.ok, true)
+  assert.equal(view.progress.lastTidy.source, 'manual')
+  assert.equal(view.progress.lastTidy.turn, 8)
+  assert.equal(view.progress.lastTidy.fromTurn, 1)
+  assert.equal(view.progress.lastTidy.toTurn, 8)
+  assert.equal(view.progress.lastTidy.attempts, 2)
+  assert.equal(view.progress.lastTidy.added, 1)
+  assert.equal(view.progress.lastTidy.error, null)
+
+  const beforeSkip = view.progress.lastTidy
+  await assert.rejects(() => host.manual('g1', 8), /没有新的剧情需要整理/)
+  assert.deepEqual((await host.call('list', { gameId: 'g1' })).progress.lastTidy, beforeSkip)
+})
+
+test('首次校验失败后剧情版本变化：不再重试，不写入', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 8)
+  await host.call('settings', { gameId: 'g1', patch: { autoTidy: false } })
+  let calls = 0
+  host.runTaskImpl = async ({ tool }) => {
+    calls += 1
+    await tool.execute({ gameId: 'g1', arguments: { ops: [{ op: 'set', table: 'items', id: 'missing', fields: { qty: '1' } }] } })
+    host.setVersion('g1', 8, 'v8-new')
+    return { text: '' }
+  }
+  await assert.rejects(() => host.manual('g1', 8), /剧情已经变化/)
+  assert.equal(calls, 1)
+  const view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.progress.lastTidy.ok, false)
+  assert.equal(view.progress.lastTidy.error.category, 'precondition')
+  assert.equal(view.progress.lastTidy.attempts, 1)
+  assert.equal(host.record('g1', 8), null)
+})
+
+test('取消或超时类失败不重试，归为 infrastructure', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 4)
+  await host.call('settings', { gameId: 'g1', patch: { autoTidy: false } })
+  host.runTaskImpl = async () => {
+    const error = new Error('aborted')
+    error.name = 'AbortError'
+    throw error
+  }
+  await assert.rejects(() => host.manual('g1', 4), /整理已取消或超时/)
+  assert.equal(host.runTaskCalls.length, 1)
+  const view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.progress.lastTidy.ok, false)
+  assert.equal(view.progress.lastTidy.error.category, 'infrastructure')
+  assert.equal(view.progress.lastTidy.attempts, 1)
+})
+
+test('表说明与增改删规则进整理工单，不进系统提示词；超长被拒', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 8)
+  await host.call('settings', { gameId: 'g1', patch: { autoTidy: false } })
+  const schema = defaultSchema()
+  const items = schema.tables.find(t => t.id === 'items')
+  items.note = '只记影响剧情的物品'
+  items.addRule = '首次出现时新增'
+  items.setRule = '数量或持有人变化时修改'
+  items.removeRule = '彻底用完时删除'
+  await host.call('schema', { gameId: 'g1', schema })
+  host.nextOps = []
+  await host.manual('g1', 8)
+  const prompt = host.runTaskCalls[0].prompt
+  assert.match(prompt, /只记影响剧情的物品/)
+  assert.match(prompt, /首次出现时新增/)
+  assert.match(prompt, /数量或持有人变化时修改/)
+  assert.match(prompt, /彻底用完时删除/)
+  assert.match(prompt, /表规则优先级/)
+  assert.doesNotMatch(host.memberDef.system, /只记影响剧情的物品/)
+  const bad = defaultSchema()
+  bad.tables[0].note = '字'.repeat(501)
+  await assert.rejects(() => host.call('schema', { gameId: 'g1', schema: bad }), /不超过 500 字/)
+})
+
+test('隐藏列与隐藏表：不注入、不进工单，数据保留可恢复，对隐藏对象写 ops 被拒', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 4)
+  await host.call('settings', { gameId: 'g1', patch: { autoTidy: false } })
+  host.nextOps = [
+    { op: 'add', table: 'items', fields: { name: '铜钥匙', qty: '1', note: '旧花店' } },
+    { op: 'add', table: 'characters', fields: { name: '林澄', status: '平静' } },
+  ]
+  await host.manual('g1', 4)
+  let view = await host.call('list', { gameId: 'g1' })
+  const itemsId = view.snapshot.rows.items[0].id
+  const charsId = view.snapshot.rows.characters[0].id
+  const hiddenSchema = JSON.parse(JSON.stringify(view.schema))
+  hiddenSchema.tables.find(t => t.id === 'items').columns.find(c => c.key === 'note').hidden = true
+  hiddenSchema.tables.find(t => t.id === 'characters').hidden = true
+  await host.call('schema', { gameId: 'g1', schema: hiddenSchema })
+  await assert.rejects(() => host.call('update', {
+    gameId: 'g1', tableId: 'characters', id: charsId, values: { name: '林澄' },
+  }), /已隐藏，先恢复再改/)
+  let injected = await host.turnSectionDef.text({ gameId: 'g1', turn: 4 })
+  assert.match(injected, /铜钥匙/)
+  assert.doesNotMatch(injected, /旧花店/)
+  assert.doesNotMatch(injected, /林澄/)
+
+  host.addTurn('g1', 5)
+  host.nextOps = [{ op: 'set', table: 'items', id: itemsId, fields: { qty: '2' } }]
+  await host.manual('g1', 5)
+  const prompt = host.runTaskCalls.at(-1).prompt
+  assert.match(prompt, /铜钥匙/)
+  assert.doesNotMatch(prompt, /旧花店/)
+  assert.doesNotMatch(prompt, /林澄/)
+  view = await host.call('list', { gameId: 'g1' })
+  assert.deepEqual(view.snapshot.rows.items[0].values, { name: '铜钥匙', qty: '2', note: '旧花店' })
+  assert.equal(view.snapshot.rows.characters[0].values.name, '林澄')
+  injected = await host.turnSectionDef.text({ gameId: 'g1', turn: 5 })
+  assert.doesNotMatch(injected, /旧花店/)
+  assert.doesNotMatch(injected, /林澄/)
+
+  host.addTurn('g1', 6)
+  host.nextOps = [{ op: 'set', table: 'items', id: itemsId, fields: { note: '改隐藏列' } }]
+  await assert.rejects(() => host.manual('g1', 6), /已隐藏的列/)
+  view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.progress.lastTidy.error.category, 'model')
+  assert.equal(view.snapshot.coversThrough, 5)
+
+  host.addTurn('g1', 7)
+  host.nextOps = [{ op: 'set', table: 'characters', id: charsId, fields: { status: '受伤' } }]
+  await assert.rejects(() => host.manual('g1', 7), /已隐藏，不能整理/)
+  view = await host.call('list', { gameId: 'g1' })
+  assert.equal(view.snapshot.rows.characters[0].values.status, '平静')
+
+  const restored = JSON.parse(JSON.stringify(hiddenSchema))
+  restored.tables.find(t => t.id === 'items').columns.find(c => c.key === 'note').hidden = false
+  restored.tables.find(t => t.id === 'characters').hidden = false
+  await host.call('schema', { gameId: 'g1', schema: restored })
+  injected = await host.turnSectionDef.text({ gameId: 'g1', turn: 7 })
+  assert.match(injected, /旧花店/)
+  assert.match(injected, /林澄/)
+})
+
+test('表级参与整理开关：停用表不更新仍展示，全部停用不调模型不写快照', async () => {
+  const host = createFakeHost()
+  host.addTurns('g1', 4)
+  host.nextOps = [
+    { op: 'add', table: 'characters', fields: { name: '林澄', status: '平静' } },
+    { op: 'add', table: 'hero', fields: { identity: '学生' } },
+  ]
+  await host.manual('g1', 4)
+  const view = await host.call('list', { gameId: 'g1' })
+  const heroId = view.snapshot.rows.hero[0].id
+  const schemaOff = JSON.parse(JSON.stringify(view.schema))
+  schemaOff.tables.find(t => t.id === 'characters').enabled = false
+  await host.call('schema', { gameId: 'g1', schema: schemaOff })
+  host.addTurn('g1', 5)
+  host.nextOps = [{ op: 'set', table: 'hero', id: heroId, fields: { location: '旧城' } }]
+  const callsBefore = host.runTaskCalls.length
+  await host.manual('g1', 5)
+  assert.equal(host.runTaskCalls.length, callsBefore + 1)
+  const prompt = host.runTaskCalls.at(-1).prompt
+  assert.doesNotMatch(prompt, /状态表 characters/)
+  assert.doesNotMatch(prompt, /林澄/)
+  const after = await host.call('list', { gameId: 'g1' })
+  assert.equal(after.snapshot.rows.characters[0].values.status, '平静')
+  assert.equal(after.snapshot.rows.hero[0].values.location, '旧城')
+  const injected = await host.turnSectionDef.text({ gameId: 'g1', turn: 5 })
+  assert.match(injected, /林澄/)
+
+  const allOff = JSON.parse(JSON.stringify(after.schema))
+  for (const table of allOff.tables) table.enabled = false
+  await host.call('schema', { gameId: 'g1', schema: allOff })
+  const calls = host.runTaskCalls.length
+  const lastBefore = (await host.call('list', { gameId: 'g1' })).progress.lastTidy
+  await assert.rejects(() => host.manual('g1', 5), /没有参与整理的状态表/)
+  assert.equal(host.runTaskCalls.length, calls)
+  host.addTurns('g1', 8) // 6–13
+  await host.settle('g1', 13)
+  assert.equal(host.runTaskCalls.length, calls)
+  const end = await host.call('list', { gameId: 'g1' })
+  assert.deepEqual(end.progress.lastTidy, lastBefore)
+  assert.equal(end.snapshot.coversThrough, 5)
 })

@@ -56,14 +56,26 @@ test('client.js 注册模块、面板与结构清洁', () => {
 
   const clean = loaded.__test.cleanSchemaDraft({
     tables: [
-      { id: 'hero', title: ' 主角 ', single: true, isNew: true, columns: [{ key: 'identity', label: ' 身份 ', isNew: true }] },
-      { id: 'factions', title: '势力', single: false, isNew: true, columns: [{ key: 'name', label: '名称', isNew: true }] },
+      {
+        id: 'hero', title: ' 主角 ', single: true, isNew: true,
+        enabled: false, hidden: false, note: ' 记主角 ', addRule: ' 新 ', setRule: ' 改 ', removeRule: ' 删 ',
+        columns: [{ key: 'identity', label: ' 身份 ', hidden: true, isNew: true }],
+      },
+      { id: 'factions', title: '势力', single: false, hidden: true, isNew: true, columns: [{ key: 'name', label: '名称', isNew: true }] },
     ],
   })
   assert.equal(JSON.stringify(clean), JSON.stringify({
     tables: [
-      { id: 'hero', title: '主角', single: true, columns: [{ key: 'identity', label: '身份' }] },
-      { id: 'factions', title: '势力', single: false, columns: [{ key: 'name', label: '名称' }] },
+      {
+        id: 'hero', title: '主角', single: true, enabled: false, hidden: false,
+        note: '记主角', addRule: '新', setRule: '改', removeRule: '删',
+        columns: [{ key: 'identity', label: '身份', hidden: true }],
+      },
+      {
+        id: 'factions', title: '势力', single: false, enabled: true, hidden: true,
+        note: '', addRule: '', setRule: '', removeRule: '',
+        columns: [{ key: 'name', label: '名称', hidden: false }],
+      },
     ],
   }))
 })
