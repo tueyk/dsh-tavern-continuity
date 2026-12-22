@@ -109,11 +109,18 @@ function createFakeHost({ member = true } = {}) {
       }
       return null
     },
-    async listTurnData({ gameId, turn, from = 1, to = turn, limit = 20, cursor } = {}) {
+    async listTurnData({ gameId, turn, textVersion, from = 1, to = turn, limit = 20, cursor } = {}) {
       const head = headOf(gameId)
-      const at = Number.isInteger(Number(turn)) && Number(turn) >= 1 ? Number(turn) : head
+      const currentVersion = versionOf(gameId, head)
+      if (!Number.isSafeInteger(turn) || turn < 0
+        || (turn === 0 ? textVersion !== null : typeof textVersion !== 'string' || !textVersion)) {
+        throw new TypeError('需要 getTurnState 返回的 turn 和 textVersion')
+      }
+      if (turn !== head || (turn > 0 && textVersion !== currentVersion)) {
+        throw Object.assign(new Error('这一轮的正文版本已不是当前显示的版本'), { code: 'TAVERN_PLUGIN_STALE_VERSION' })
+      }
       const first = Math.max(1, Number(from) || 1)
-      const last = Math.min(head, Number(to) || at, at)
+      const last = Math.min(head, Number(to) || turn, turn)
       const before = cursor && Number.isInteger(cursor.before) ? cursor.before : last + 1
       const records = []
       for (let t = Math.min(last, before - 1); t >= first && records.length < limit; t--) {
