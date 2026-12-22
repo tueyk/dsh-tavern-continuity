@@ -4,16 +4,53 @@ import {
   defaultSchema, validateSchema, projectRows, renderStateText, applyOps, buildUpdatedRow,
   normalizeSettings, mergeSettings, makeSnapshot, snapshotBytes, countRows, normalizeProgress, SNAPSHOT_BYTES,
   validateSummaryDraft, validateSummarySet, normalizeStoredSummary, renderSummaryText,
+  fillBuiltinPromptDefaults, MAX_RULE_CHARS,
 } from '../lib/model.mjs'
+import { normalizeMeta } from '../lib/store.mjs'
 
 test('默认结构：五张内置表，主角单条、其余多条', () => {
   const schema = defaultSchema()
   assert.deepEqual(schema.tables.map(t => t.id), ['hero', 'characters', 'items', 'skills', 'quests'])
   assert.equal(schema.tables.find(t => t.id === 'hero').single, true)
   assert.equal(schema.tables.every(t => t.enabled === true && t.hidden === false), true)
-  assert.equal(schema.tables.every(t => t.note === '' && t.addRule === '' && t.setRule === '' && t.removeRule === ''), true)
+  assert.equal(schema.tables.every(t => [t.note, t.addRule, t.setRule, t.removeRule].every(v => typeof v === 'string' && v.trim().length > 0 && [...v].length <= MAX_RULE_CHARS)), true)
   assert.equal(schema.tables.every(t => t.columns.every(c => c.hidden === false)), true)
   assert.equal(validateSchema(schema).tables.length, 5)
+})
+
+test('内置提示词迁移：只补内置表的空白项，不覆盖已有内容，保存后清空也不会被回填', () => {
+  const base = defaultSchema()
+  const old = structuredClone(base)
+  for (const table of old.tables) {
+    table.note = ''
+    table.addRule = ''
+    table.setRule = ''
+    table.removeRule = ''
+  }
+  const items = old.tables.find(t => t.id === 'items')
+  items.note = '只记重要物品'
+  old.tables.push({
+    id: 'factions', title: '势力', single: false, enabled: true, hidden: false,
+    note: '', addRule: '', setRule: '', removeRule: '',
+    columns: [{ key: 'name', label: '名称', hidden: false }],
+  })
+  const migrated = normalizeMeta({ schema: old, settings: { autoTidy: false }, progress: {} })
+  const hero = migrated.schema.tables.find(t => t.id === 'hero')
+  assert.equal(hero.note, base.tables.find(t => t.id === 'hero').note)
+  assert.equal(hero.addRule, base.tables.find(t => t.id === 'hero').addRule)
+  assert.equal(migrated.schema.tables.find(t => t.id === 'items').note, '只记重要物品')
+  assert.equal(migrated.schema.tables.find(t => t.id === 'items').addRule, base.tables.find(t => t.id === 'items').addRule)
+  assert.equal(migrated.schema.tables.find(t => t.id === 'factions').note, '')
+  assert.equal(migrated.schemaDefaultsVersion, 1)
+
+  const cleared = structuredClone(migrated)
+  cleared.schema.tables.find(t => t.id === 'hero').note = ''
+  assert.equal(normalizeMeta(cleared).schema.tables.find(t => t.id === 'hero').note, '')
+
+  const manual = fillBuiltinPromptDefaults(old, { onlyEmpty: true })
+  assert.equal(manual.tables.find(t => t.id === 'items').note, '只记重要物品')
+  assert.equal(manual.tables.find(t => t.id === 'hero').note, base.tables.find(t => t.id === 'hero').note)
+  assert.equal(manual.tables.find(t => t.id === 'factions').note, '')
 })
 
 test('结构校验：内置表不能删、single 不能改，重复 id/key 拒绝', () => {
